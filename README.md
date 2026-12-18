@@ -264,7 +264,7 @@ In Node.js require the library and initialize it for a specific host and API key
     var ProtobiAPI = require('./js/protobi-javascript-api')
 
     var PROTOBI_URL = "https://app.protobi.com"
-    var PROTOBI_API_KEY = "c1001580-56f4-400e-a210-212d03309e80"
+    var PROTOBI_API_KEY = "YOUR_API_KEY"
     
     var protobiAPI = new ProtobiAPI(PROTOBI_URL, PROTOBI_API_KEY)
 

@@ -27,9 +27,49 @@ const ProtobiAPI = await import(apiPath).then(m => m.default || m);
 const RATE_LIMIT_RETRY_DELAY_MS = 60_000;
 const RATE_LIMIT_MAX_RETRIES = 5;
 
-// Which data tables to clone: just the primary one, every one, or none at all
-// (dataset metadata and elements only).
-const DATA_TABLE_MODES = ['primary', 'all', 'none'];
+const TABLE_TYPES = ['data', 'process', 'document'];
+const EXCLUSIVE_TABLE_SELECTORS = ['primary', 'all', 'none'];
+const TABLE_SELECTORS = [...EXCLUSIVE_TABLE_SELECTORS, ...TABLE_TYPES];
+
+export function parseTableSelection(selection) {
+  const selectors = String(selection || '')
+    .split(',')
+    .map(value => value.trim())
+    .filter(Boolean);
+
+  const invalid = selectors.filter(value => !TABLE_SELECTORS.includes(value));
+  if (selectors.length === 0 || invalid.length > 0) {
+    const detail = invalid.length > 0 ? `: ${invalid.join(', ')}` : '';
+    throw new Error(`Invalid table selector${detail}. Use ${TABLE_SELECTORS.join(', ')}`);
+  }
+
+  const exclusive = selectors.filter(value => EXCLUSIVE_TABLE_SELECTORS.includes(value));
+  if (selectors.length > 1 && exclusive.length > 0) {
+    throw new Error(`${exclusive.join(', ')} cannot be combined with other table selectors`);
+  }
+
+  return [...new Set(selectors)];
+}
+
+export function selectTablesForClone(tables, selection, dataset = {}) {
+  const selectors = parseTableSelection(selection);
+
+  if (selectors[0] === 'primary') {
+    const primaryTable = dataset.primary || dataset.primary_table;
+    return primaryTable
+      ? tables.filter(table => table.key === primaryTable)
+      : tables;
+  }
+
+  if (selectors[0] === 'all') return tables;
+  if (selectors[0] === 'none') return [];
+
+  return tables.filter(table => selectors.includes(table.type));
+}
+
+export function shouldTransferTableFiles(table, selection, dataset = {}) {
+  return selectTablesForClone([table], selection, dataset).length === 1;
+}
 
 function isRateLimitError(err) {
   return /(?:HTTP\s*)?429\b|too many requests/i.test(err?.message || '');
@@ -88,6 +128,10 @@ export function hasOriginalSourceFile(tableDefinition) {
   return tableDefinition?.type !== 'process' && !!tableDefinition?.s3path;
 }
 
+export function hasProcessedSourceData(tableDefinition) {
+  return tableDefinition?.type === 'data' || tableDefinition?.type === 'process';
+}
+
 /**
  * Retry a request when the server's rate limiter asks us to slow down.
  *
@@ -130,8 +174,9 @@ function parseArgs() {
     .option('--source-api-key <key>', 'Source API key (or set PROTOBI_API_KEY_SOURCE)')
     .option('--dest-host <url>', 'Destination API host (default: http://localhost:5000)')
     .option('--dest-api-key <key>', 'Destination API key (or set PROTOBI_API_KEY_DEST)')
-    .option('--skip-files', 'Skip data file transfers')
-    .option('--data-tables <mode>', 'Which tables to clone: "primary" (default), "all" or "none"', 'primary')
+    .option('--skip-files', 'Skip all table file/data transfers while retaining selected card definitions')
+    .option('--data-tables <selectors>', 'Cards to clone: primary (default), all, none, or comma-separated data,process,document')
+    .option('--table-files <selectors>', 'Card types whose external files/data are transferred (default: all)')
     .option('--force-streaming', 'Force the destination to use its streaming upload pipeline')
     .option('--on-error <action>', 'Table error policy: "stop" (default) or "continue"')
     .option('-v, --verbose', 'Show detailed progress output')
@@ -149,7 +194,8 @@ function parseArgs() {
     destHost: opts.destHost || null,
     destApiKey: opts.destApiKey || null,
     skipFiles: opts.skipFiles || false,
-    dataTables: opts.dataTables || 'primary',
+    dataTables: opts.dataTables,
+    tableFiles: opts.tableFiles,
     forceStreaming: opts.forceStreaming || false,
     onError: opts.onError || null,
     verbose: opts.verbose || false,
@@ -184,7 +230,7 @@ async function saveConfig(configPath, config) {
 /**
  * Merge configurations (CLI args override config file)
  */
-function mergeConfigs(fileConfig, cliArgs) {
+export function mergeConfigs(fileConfig, cliArgs) {
   const config = {
     datasetId: cliArgs.datasetId || fileConfig?.datasetId || null,
     destDatasetId: cliArgs.destDatasetId || fileConfig?.destDatasetId || null,
@@ -197,7 +243,10 @@ function mergeConfigs(fileConfig, cliArgs) {
       apiKey: cliArgs.destApiKey || fileConfig?.dest?.apiKey || process.env.PROTOBI_API_KEY_DEST || null
     },
     skipFiles: cliArgs.skipFiles || fileConfig?.skipFiles || false,
-    dataTables: cliArgs.dataTables || fileConfig?.dataTables || 'primary',
+    dataTables: cliArgs.dataTables !== undefined ? cliArgs.dataTables
+      : fileConfig?.dataTables !== undefined ? fileConfig.dataTables : 'primary',
+    tableFiles: cliArgs.tableFiles !== undefined ? cliArgs.tableFiles
+      : fileConfig?.tableFiles !== undefined ? fileConfig.tableFiles : 'all',
     forceStreaming: cliArgs.forceStreaming || fileConfig?.forceStreaming || false,
     onError: cliArgs.onError || fileConfig?.onError || 'stop',
     verbose: cliArgs.verbose || fileConfig?.verbose || false
@@ -210,7 +259,7 @@ function mergeConfigs(fileConfig, cliArgs) {
 /**
  * Clone dataset metadata
  */
-async function cloneDataset(sourceAPI, destAPI, sourceDatasetId, destDatasetId, verbose) {
+export async function cloneDataset(sourceAPI, destAPI, sourceDatasetId, destDatasetId, verbose) {
   // Use source ID as destination ID if not specified
   const targetDestId = destDatasetId || sourceDatasetId;
 
@@ -256,10 +305,7 @@ async function cloneDataset(sourceAPI, destAPI, sourceDatasetId, destDatasetId, 
     }
   } catch (err) {
     // Dataset doesn't exist, try to create it
-    if (err.message.includes('404')) {
-        console.error(`Unable to update Dataset ${targetDestId} on destination`);
-        console.error(err)
-        process.exit(1)
+    if (isNotFoundError(err)) {
       if (verbose) {
         console.error(`Dataset not found, creating new dataset with ID: ${targetDestId}`);
       }
@@ -347,18 +393,11 @@ async function cloneElements(sourceAPI, destAPI, sourceDatasetId, destDatasetId,
 /**
  * Clone data tables
  */
-async function cloneDataTables(sourceAPI, destAPI, sourceDatasetId, destDatasetId, dataset, dataTables, skipFiles, forceStreaming, onError, verbose) {
+async function cloneDataTables(sourceAPI, destAPI, sourceDatasetId, destDatasetId, dataset, dataTables, tableFiles, forceStreaming, onError, verbose) {
   if (verbose) {
     console.error('\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
     console.error('Step 3: Cloning Data Tables');
     console.error('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n');
-  }
-
-  if (skipFiles) {
-    if (verbose) {
-      console.error('⚠ Skipping file transfers (--skip-files)');
-    }
-    return;
   }
 
   if (dataTables === 'none') {
@@ -394,16 +433,21 @@ async function cloneDataTables(sourceAPI, destAPI, sourceDatasetId, destDatasetI
     console.error(`✓ Found ${tables.length} data tables`);
   }
 
-  // Filter tables based on mode
+  // Filter tables based on the selected domain-level table type policy.
   if (dataTables === 'primary') {
     const primaryTable = dataset.primary || dataset.primary_table;
     if (primaryTable) {
-      tables = tables.filter(t => t.key === primaryTable);
+      tables = selectTablesForClone(tables, dataTables, dataset);
       if (verbose) {
         console.error(`✓ Filtered to primary table: ${primaryTable}`);
       }
     } else if (verbose) {
       console.error('⚠ No primary table specified, cloning all tables');
+    }
+  } else {
+    tables = selectTablesForClone(tables, dataTables, dataset);
+    if (verbose && dataTables !== 'all') {
+      console.error(`✓ Filtered to ${tables.length} tables matching: ${dataTables}`);
     }
   }
 
@@ -435,7 +479,10 @@ async function cloneDataTables(sourceAPI, destAPI, sourceDatasetId, destDatasetI
 
       // Process cards own code plus an optional materialized CSV result. Their
       // result must come from the processed-data endpoint, never from s3path.
+      // Documents own either an original artifact or inline `fn` content; an
+      // inline document has no processed-data representation.
       const hasOriginalFile = hasOriginalSourceFile(fullTableDef);
+      const hasProcessedData = hasProcessedSourceData(fullTableDef);
       const destinationTableDef = { ...fullTableDef };
       for (const storageField of ['s3path', 's3csv', 's3metadata', 's3md']) {
         delete destinationTableDef[storageField];
@@ -455,6 +502,15 @@ async function cloneDataTables(sourceAPI, destAPI, sourceDatasetId, destDatasetI
         }
       } catch (err) {
         throw new Error(`Failed to create table definition on DEST: ${err.message}`);
+      }
+
+      if (!shouldTransferTableFiles(fullTableDef, tableFiles, dataset)) {
+        if (verbose) {
+          console.error(`  → Skipping external file/data transfer for type=${fullTableDef.type}`);
+          console.error(`  ✓ Cloned table definition ${table.key}`);
+        }
+        clonedCount++;
+        continue;
       }
 
       // Step 3: Prefer the originally uploaded file. Older tables may only
@@ -484,12 +540,16 @@ async function cloneDataTables(sourceAPI, destAPI, sourceDatasetId, destDatasetI
           } catch (err) {
             if (err.status !== 404) throw err;
             if (verbose) {
-              console.error(`  ⚠ Original file not found; falling back to processed CSV`);
+              console.error(
+                hasProcessedData
+                  ? `  ⚠ Original file not found; falling back to processed CSV`
+                  : `  ⚠ Original file not found; cloning definition without an artifact`
+              );
             }
           }
         }
 
-        if (!uploadFile) {
+        if (!uploadFile && hasProcessedData) {
           if (verbose) {
             console.error(`  → Downloading processed CSV data`);
           }
@@ -509,6 +569,8 @@ async function cloneDataTables(sourceAPI, destAPI, sourceDatasetId, destDatasetI
               console.error(`  → No source file or processed data found`);
             }
           }
+        } else if (!uploadFile && verbose) {
+          console.error(`  → No external artifact; content is stored in the table definition`);
         }
       } catch (err) {
         throw new Error(`Failed to download from SOURCE: ${err.message}`);
@@ -611,9 +673,21 @@ async function main() {
     process.exit(1);
   }
 
-  if (!DATA_TABLE_MODES.includes(config.dataTables)) {
+  try {
+    config.dataTables = parseTableSelection(config.dataTables).join(',');
+  } catch (err) {
     console.error(`✗ Error: Invalid --data-tables value "${config.dataTables}"`);
-    console.error(`Use one of: ${DATA_TABLE_MODES.join(', ')}`);
+    console.error(err.message);
+    process.exit(1);
+  }
+
+  try {
+    config.tableFiles = config.skipFiles
+      ? 'none'
+      : parseTableSelection(config.tableFiles).join(',');
+  } catch (err) {
+    console.error(`✗ Error: Invalid --table-files value "${config.tableFiles}"`);
+    console.error(err.message);
     process.exit(1);
   }
 
@@ -634,6 +708,7 @@ async function main() {
     console.error(`  Dest API:      ${config.dest.apiKey ? '✓ Configured' : 'None (cookies)'}`);
     console.error(`  Skip Files:    ${config.skipFiles}`);
     console.error(`  Data Tables:   ${config.dataTables}`);
+    console.error(`  Table Files:   ${config.tableFiles}`);
     console.error(`  Force Stream:  ${config.forceStreaming}`);
     console.error(`  On Error:      ${config.onError}\n`);
   }
@@ -650,7 +725,7 @@ async function main() {
     await cloneElements(sourceAPI, destAPI, datasetInfo.sourceId, datasetInfo.destId, config.verbose);
 
     // Clone data tables
-    await cloneDataTables(sourceAPI, destAPI, datasetInfo.sourceId, datasetInfo.destId, datasetInfo.dataset, config.dataTables, config.skipFiles, config.forceStreaming, config.onError, config.verbose);
+    await cloneDataTables(sourceAPI, destAPI, datasetInfo.sourceId, datasetInfo.destId, datasetInfo.dataset, config.dataTables, config.tableFiles, config.forceStreaming, config.onError, config.verbose);
 
     // Success - output destination ID to stdout (for piping/scripting)
     console.log(datasetInfo.destId);

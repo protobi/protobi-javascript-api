@@ -11,5 +11,6 @@
     "comment": "Set to null to use browser cookies, or provide API key for automated access"
   },
   "skipFiles": false,
-  "comment": "Set skipFiles to true to clone only metadata (dataset + elements) without data files"
+  "tableFiles": "all",
+  "comment": "Set skipFiles to true to clone selected card definitions without external table files or materialized data"
 }
